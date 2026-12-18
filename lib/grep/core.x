@@ -25,6 +25,7 @@
   list->string string-append string-concat reverse append map set-first!
   file-read-all file-write file-exists? file-type file-ltype file-list-dir)
 (import grep/bre grep-compile-one grep-lower grep-hit grep-hit-at)
+(import x/core/doors heap-collect)
 
 (def grep-options
   (Opts declare "grep"
@@ -202,10 +203,19 @@
       (Err raise (lit grep)
         (string-append "can't open pattern file " path) ()))))
 
+; The engine collects at no time of its own, so what a step of a loop
+; makes stays until something sweeps.  The two loops over the input sweep
+; on these masks, x-coreutils' (cu-sweep-bytes, cu-sweep-lines): a step
+; over a byte leaves hundreds of objects, a step over a line tens of
+; thousands, and a sweep walks the whole heap.
+(def %grep-sweep-bytes 2047)
+(def %grep-sweep-lines 63)
+
 ; input to lines: split on newline, a trailing newline closing the last
 ; line rather than opening an empty one (bytes, the x-awk pattern)
 (def %grep-lines-go
   (fn (self s end i start acc)
+    (if (if (> i 0) (= (& i %grep-sweep-bytes) 0) #f) (heap-collect) ())
     (if (>= i end)
       (if (> i start)
         (reverse (pair (substring s start end) acc))
@@ -440,9 +450,10 @@
         (if only
           (only-out prefix? name line lline ln)
           (print-line prefix? name line ln ":"))))
-    ; on to the next line
+    ; on to the next line, with a sweep when the mask says
     (def next
       (fn (_ again prefix? name ls ln nmatches n-after bef)
+        (if (= (& ln %grep-sweep-lines) 0) (heap-collect) ())
         (again prefix? name (rest ls) ln nmatches n-after bef)))
     (def after-one
       (fn (_ again prefix? name ls ln nmatches n-after bef line)
@@ -520,12 +531,17 @@
           (%grep-errno-text (if (Err err? e) (e msg) (Err code-of e))))))
     ; a file opened and read; an open error is reported and remembered
     ; for the status.  Answers scan-file's answer, or #f when it would not
-    ; open.
+    ; open.  Each file's text and lines are swept once it is scanned, so a
+    ; walk holds one file's worth.
+    (def scanned
+      (fn (_ r)
+        (heap-collect)
+        r))
     (def grep-path
       (fn (_ prefix? path)
         (def text (guard (e (read-error! path e)) (file-read-all path)))
         (if (null? text) #f
-          (scan-file prefix? path (grep-lines text)))))
+          (scanned (scan-file prefix? path (grep-lines text))))))
     ; busybox's file_action_grep: a link is looked through, and one to a
     ; directory or to nothing is passed over
     (def visit-file
